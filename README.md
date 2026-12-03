@@ -36,7 +36,7 @@ be-more-agent/
 ├── setup.sh                   # Auto-installer script
 ├── wakeword.onnx              # OpenWakeWord model (The "Ear")
 ├── config.json                # User settings (Models, Prompt, Hardware)
-├── chat_memory.json           # Conversation history
+├── memory.json                # Conversation history (created at runtime)
 ├── requirements.txt           # Python dependencies
 ├── whisper.cpp/               # Speech-to-Text engine
 ├── piper/                     # Piper TTS engine & voice models
@@ -72,7 +72,7 @@ curl -fsSL https://ollama.com/install.sh| sh
 ```
 *Pull the required models:*
 ```bash
-ollama pull gemma:2b
+ollama pull gemma3:1b
 ollama pull moondream
 ```
 
@@ -83,10 +83,10 @@ cd be-more-agent
 chmod +x setup.sh
 ./setup.sh
 ```
-*The setup script will install system libraries, create necessary folders, download Piper TTS, and set up the Python virtual environment.*
+*The setup script will install system libraries, create necessary folders, build Whisper.cpp (speech-to-text), download Piper TTS and the BMO voice, and set up the Python virtual environment. Building Whisper takes a few minutes on a Pi.*
 
 ### 4. Configure the Wake Word
-The setup script downloads a default wake word ("Hey Jarvis"). To use your own:
+The repo includes a **"Hey BMO"** wake word model (`wakeword.onnx`). If that file is missing, the setup script downloads OpenWakeWord's "Hey Jarvis" model instead. To use your own:
 1. Train a model at [OpenWakeWord](https://github.com/dscripka/openWakeWord).
 2. Place the `.onnx` file in the root folder.
 3. Rename it to `wakeword.onnx`.
@@ -101,18 +101,22 @@ python agent.py
 
 ## 📂 Configuration (`config.json`)
 
-You can modify the hardware behavior and personality in `config.json`. The `agent.py` script creates this on the first run if it doesn't exist, but you can create it manually:
+You can modify the hardware behavior and personality in `config.json`. If it's missing, `agent.py` uses built-in defaults. A minimal example:
 
 ```json
 {
     "text_model": "gemma3:1b",
     "vision_model": "moondream",
-    "voice_model": "piper/en_GB-semaine-medium.onnx",
+    "voice_model": "voices/bmo.onnx",
     "chat_memory": true,
     "camera_rotation": 0,
     "system_prompt_extras": "You are a helpful robot assistant. Keep responses short and cute."
 }
 ```
+
+* `system_prompt` (optional) replaces the built-in personality and tool instructions; `system_prompt_extras` is added to the end of whichever prompt is used. Changes take effect on the next start.
+* `chat_memory`: set to `false` to stop saving the conversation to `memory.json` between runs.
+* `voice_model`: if the file is missing, the default Piper voice (`piper/en_GB-semaine-medium.onnx`) is used.
 
 ---
 
@@ -131,12 +135,14 @@ This project features a custom, locally fine-tuned text-to-speech model to make 
 When you run the `setup.sh` script, it will automatically download the compiled `.onnx` model and its `.json` configuration file from the [Releases page](https://github.com/brenpoly/be-more-agent/releases) and place them into a local `voices/` directory.
 
 **Manual Installation (if you are not using setup.sh):**
-1. Download `bmo.onnx` and `bmo.onnx.json` from the [Latest Release](https://github.com/brenpoly/be-more-agent/releases).
+1. Download `bmo.onnx` and `bmo.onnx.json` from the [voice release (v1.0-voice)](https://github.com/brenpoly/be-more-agent/releases/tag/v1.0-voice).
 2. Create a folder named `voices/` in the root directory of this repository.
 3. Place both downloaded files inside the `voices/` folder.
 4. Ensure your `config.json` file points to the new model:
    ```json
    "voice_model": "voices/bmo.onnx"
+   ```
+
 ---
 
 ## ⚠️ Troubleshooting
@@ -148,14 +154,12 @@ If your custom BMO voice sounds incredibly deep, slow, or "demonic," don't panic
 
 Here is how to fix it:
 
-**Fix 1: Match the Sample Rate**
-By default, `agent.py` expects "medium" quality models and plays audio at 22050 Hz. If your custom model was trained at a different quality (like 48000 Hz or 16000 Hz), playing it at the default rate will stretch or compress the audio, severely altering the pitch.
+**Fix 1: Check the Sample Rate file**
+`agent.py` reads the voice's sample rate from the `.onnx.json` file next to the model (e.g., `voices/bmo.onnx.json`) and plays audio at that rate. If the `.json` file is missing or unreadable, it falls back to 22050 Hz, which makes 16000 Hz or 48000 Hz voices sound too slow or too fast.
 
-1. Open your model's configuration file (e.g., `voices/bmo.onnx.json`).
-2. Look for the `"sample_rate"` property and note the number (e.g., `22050`, `16000`, `48000`).
-3. Open `agent.py` and find the line: `PIPER_RATE = 22050`.
-4. Change that number to match the sample rate in your `.json` file.
-5. Save the file and restart the agent.
+1. Make sure `voices/bmo.onnx.json` (or your model's `.json`) sits next to the `.onnx` file with the same name plus `.json`.
+2. Open it and check that `"audio": {"sample_rate": ...}` matches the rate the model was trained at.
+3. Restart the agent; it prints `[VOICE] ... not found` if it fell back to the default voice.
 
 **Fix 2: Check the Length Scale**
 If the sample rates match perfectly, the issue might be the model's internal pacing setting.
