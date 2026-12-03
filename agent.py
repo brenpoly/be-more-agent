@@ -59,20 +59,28 @@ WAKE_WORD_THRESHOLD = 0.5
 # HARDWARE SETTINGS
 INPUT_DEVICE_NAME = None
 
+DEFAULT_VOICE_MODEL = "piper/en_GB-semaine-medium.onnx"
+
 DEFAULT_CONFIG = {
     "text_model": "gemma3:1b",
     "vision_model": "moondream",
-    "voice_model": "piper/en_GB-semaine-medium.onnx",
+    "voice_model": "voices/bmo.onnx",
     "chat_memory": True,
     "camera_rotation": 0,
+    "system_prompt": None,
     "system_prompt_extras": "",
     "input_device": None,
     "input_sample_rate": None
 }
 
+# Max past messages (user + assistant) sent to the LLM and kept in memory.json
+MAX_HISTORY_MESSAGES = 10
+
 # LLM SETTINGS
+# keep_alive is a request parameter, not a model option: -1 keeps the model loaded
+# so replies stay fast after the agent has been idle.
+OLLAMA_KEEP_ALIVE = -1
 OLLAMA_OPTIONS = {
-    'keep_alive': '-1',     
     'num_thread': 4,
     'temperature': 0.7,     
     'top_k': 40,
@@ -93,6 +101,26 @@ def load_config():
 CURRENT_CONFIG = load_config()
 TEXT_MODEL = CURRENT_CONFIG["text_model"]
 VISION_MODEL = CURRENT_CONFIG["vision_model"]
+CHAT_MEMORY = bool(CURRENT_CONFIG.get("chat_memory", True))
+
+def resolve_voice_model(config):
+    """Return the configured Piper voice, falling back to the default voice if it's missing."""
+    voice = config.get("voice_model") or DEFAULT_VOICE_MODEL
+    if not os.path.exists(voice) and os.path.exists(DEFAULT_VOICE_MODEL):
+        print(f"[VOICE] {voice} not found, using {DEFAULT_VOICE_MODEL}", flush=True)
+        voice = DEFAULT_VOICE_MODEL
+    return voice
+
+def voice_sample_rate(voice_path, default=22050):
+    """Read the sample rate from the voice's .onnx.json so custom voices play at the right pitch."""
+    try:
+        with open(voice_path + ".json", "r") as f:
+            return int(json.load(f)["audio"]["sample_rate"])
+    except Exception:
+        return default
+
+VOICE_MODEL = resolve_voice_model(CURRENT_CONFIG)
+PIPER_RATE = voice_sample_rate(VOICE_MODEL)
 
 def resolve_input_device(config):
     requested = config.get("input_device")
@@ -156,6 +184,40 @@ def choose_input_samplerate(device, preferred=None):
 
     return int(candidates[0]) if candidates else 44100
 
+def tool_call_start(text):
+    """Find where a JSON tool call starts in streamed text.
+
+    Returns (index, status): "yes" = a tool call starts at index, "maybe" = can't
+    tell yet (hold the text from index until more arrives), "no" = plain speech.
+    Handles bare JSON ({"action": ...}) and fenced JSON (```json {...}).
+    """
+    pos = 0
+    while True:
+        hits = [p for p in (text.find("{", pos), text.find("`", pos)) if p != -1]
+        if not hits:
+            return -1, "no"
+        idx = min(hits)
+        rest = text[idx:]
+        if rest.startswith("`"):
+            rest = rest.lstrip("`").lstrip()
+            if rest[:4].lower() == "json":
+                rest = rest[4:]
+            elif "json".startswith(rest.lower()):
+                return idx, "maybe"          # could still become ```json
+            rest = rest.lstrip()
+            if not rest:
+                return idx, "maybe"
+            if not rest.startswith("{"):
+                pos = idx + 1                # just backticks in normal text
+                continue
+        after = rest[1:].lstrip()
+        if not after:
+            return idx, "maybe"
+        if after.startswith('"'):
+            return idx, "yes"
+        pos = idx + 1                        # a brace that isn't JSON
+
+
 class BotStates:
     IDLE = "idle"             
     LISTENING = "listening"   
@@ -191,7 +253,10 @@ You: {"action": "capture_image", "value": "environment"}
 ### END EXAMPLES ###
 """
 
-SYSTEM_PROMPT = BASE_SYSTEM_PROMPT + "\n\n" + CURRENT_CONFIG.get("system_prompt_extras", "")
+# "system_prompt" in config.json replaces the built-in prompt; "system_prompt_extras" is appended.
+SYSTEM_PROMPT = (CURRENT_CONFIG.get("system_prompt") or BASE_SYSTEM_PROMPT).strip()
+if CURRENT_CONFIG.get("system_prompt_extras"):
+    SYSTEM_PROMPT += "\n\n" + CURRENT_CONFIG["system_prompt_extras"]
 
 # Sound Directories
 greeting_sounds_dir = "sounds/greeting_sounds"
@@ -238,8 +303,14 @@ class BotGUI:
         self.tts_queue_lock = threading.Lock() 
         self.tts_thread = None       
         self.tts_active = threading.Event()
-        self.current_audio_process = None 
+        self.current_audio_process = None
         self.exiting = False
+        # Typing Enter in a terminal triggers listening. When there is no terminal
+        # (systemd, autostart), stdin is always "readable" and would trigger nonstop.
+        try:
+            self.stdin_is_tty = sys.stdin is not None and sys.stdin.isatty()
+        except Exception:
+            self.stdin_is_tty = False
         
         # --- WAKE WORD INITIALIZATION ---
         print("[INIT] Loading Wake Word...", flush=True)
@@ -522,11 +593,10 @@ class BotGUI:
             self.tts_thread.start()
             
             while True:
+                # Clear any interrupt left over from the previous reply, so the
+                # next wake word isn't swallowed.
+                self.interrupted.clear()
                 trigger_source = self.detect_wake_word_or_ptt()
-                if self.interrupted.is_set():
-                    self.interrupted.clear()
-                    self.set_state(BotStates.IDLE, "Resetting...")
-                    continue
 
                 self.set_state(BotStates.LISTENING, "I'm listening!")
                 
@@ -634,10 +704,11 @@ class BotGUI:
                         self.ptt_event.clear()
                         raise StopIteration("PTT")
 
-                    rlist, _, _ = select.select([sys.stdin], [], [], 0.001)
-                    if rlist: 
-                        sys.stdin.readline()
-                        raise StopIteration("CLI")
+                    if self.stdin_is_tty:
+                        rlist, _, _ = select.select([sys.stdin], [], [], 0.001)
+                        if rlist:
+                            sys.stdin.readline()
+                            raise StopIteration("CLI")
 
                     # If fallback mode (blocksize 0), read fixed amount
                     read_size = input_chunk_size
@@ -808,136 +879,153 @@ class BotGUI:
     # 5. CHAT & RESPOND
     # =========================================================================
 
+    def _queue_sentence(self, sentence):
+        clean = sentence.strip()
+        if clean and re.search(r'[a-zA-Z0-9]', clean):
+            with self.tts_queue_lock: self.tts_queue.append(clean)
+
+    def _say(self, text, img_path=None):
+        """Show and speak a complete (non-streamed) reply."""
+        self.thinking_sound_active.clear()
+        self.set_state(BotStates.SPEAKING, "Speaking...", cam_path=img_path)
+        self.append_to_text("BOT: ", newline=False)
+        self.append_to_text(text, newline=True)
+        with self.tts_queue_lock: self.tts_queue.append(text)
+
+    def _remember(self, user_text, reply):
+        """Store a finished exchange (the question AND the answer) in this session's memory."""
+        if not reply or not reply.strip():
+            return
+        self.session_memory.append({"role": "user", "content": user_text})
+        self.session_memory.append({"role": "assistant", "content": reply.strip()})
+
+    def _history(self):
+        """Current system prompt + the most recent exchanges."""
+        past = (self.permanent_memory + self.session_memory)[1:]
+        return [{"role": "system", "content": SYSTEM_PROMPT}] + past[-MAX_HISTORY_MESSAGES:]
+
     def chat_and_respond(self, text, img_path=None):
         if "forget everything" in text.lower() or "reset memory" in text.lower():
             self.session_memory = []
             self.permanent_memory = [{"role": "system", "content": SYSTEM_PROMPT}]
             self.save_chat_history()
-            with self.tts_queue_lock: 
+            with self.tts_queue_lock:
                 self.tts_queue.append("Okay. Memory wiped.")
             self.set_state(BotStates.IDLE, "Memory Wiped")
             return
 
         model_to_use = VISION_MODEL if img_path else TEXT_MODEL
         self.set_state(BotStates.THINKING, "Thinking...", cam_path=img_path)
-        
-        messages = []
+
         if img_path:
             messages = [{"role": "user", "content": text, "images": [img_path]}]
         else:
-            user_msg = {"role": "user", "content": text}
-            messages = self.permanent_memory + self.session_memory + [user_msg]
-        
+            messages = self._history() + [{"role": "user", "content": text}]
+
         self.thinking_sound_active.set()
         threading.Thread(target=self._run_thinking_sound_loop, daemon=True).start()
-        
-        full_response_buffer = ""
-        sentence_buffer = "" 
-        
+
+        full_response_buffer = ""   # everything the model said
+        unspoken = ""               # received, but not yet shown/spoken
+        sentence_buffer = ""
+        is_action_mode = False
+        started_speaking = False
+
+        def emit(piece):
+            nonlocal sentence_buffer, started_speaking
+            if not piece or (not started_speaking and not piece.strip()):
+                return
+            self.thinking_sound_active.clear()
+            if not started_speaking:
+                started_speaking = True
+                self.set_state(BotStates.SPEAKING, "Speaking...", cam_path=img_path)
+                self.append_to_text("BOT: ", newline=False)
+            self._stream_to_text(piece)
+            sentence_buffer += piece
+            if any(punct in piece for punct in ".!?\n"):
+                self._queue_sentence(sentence_buffer)
+                sentence_buffer = ""
+
         try:
-            stream = ollama.chat(model=model_to_use, messages=messages, stream=True, options=OLLAMA_OPTIONS)
-            
-            is_action_mode = False
-            
+            stream = ollama.chat(model=model_to_use, messages=messages, stream=True,
+                                 options=OLLAMA_OPTIONS, keep_alive=OLLAMA_KEEP_ALIVE)
+
             for chunk in stream:
-                if self.interrupted.is_set(): break 
+                if self.interrupted.is_set(): break
                 content = chunk['message']['content']
                 full_response_buffer += content
-                
-                if '{"' in content or "action:" in content.lower():
-                    is_action_mode = True
-                    self.thinking_sound_active.clear()
-                    continue 
-
                 if is_action_mode: continue
 
-                self.thinking_sound_active.clear()
-                if self.current_state != BotStates.SPEAKING:
-                    self.set_state(BotStates.SPEAKING, "Speaking...", cam_path=img_path)
-                    self.append_to_text("BOT: ", newline=False)
+                # Check the accumulated text, not just this chunk: '{' and '"' often
+                # arrive in separate chunks, and the JSON would otherwise be read aloud.
+                unspoken += content
+                idx, status = tool_call_start(unspoken)
+                if status == "yes":
+                    emit(unspoken[:idx])
+                    unspoken = ""
+                    is_action_mode = True
+                    self.thinking_sound_active.clear()
+                elif status == "maybe":
+                    emit(unspoken[:idx])     # speak what's safe, hold the rest
+                    unspoken = unspoken[idx:]
+                else:
+                    emit(unspoken)
+                    unspoken = ""
 
-                self._stream_to_text(content)
-                
-                sentence_buffer += content
-                if any(punct in content for punct in ".!?\n"):
-                    clean_sentence = sentence_buffer.strip()
-                    if clean_sentence and re.search(r'[a-zA-Z0-9]', clean_sentence):
-                        with self.tts_queue_lock: self.tts_queue.append(clean_sentence)
-                    sentence_buffer = ""
+            if not is_action_mode and not self.interrupted.is_set():
+                emit(unspoken)                          # held text that never became a tool call
+                self._queue_sentence(sentence_buffer)   # last sentence with no final punctuation
 
             if is_action_mode:
                 action_data = self.extract_json_from_text(full_response_buffer)
-                if action_data:
-                    tool_result = self.execute_action_and_get_result(action_data)
+                tool_result = self.execute_action_and_get_result(action_data) if action_data else "INVALID_ACTION"
 
-                    if tool_result and tool_result.startswith("CHAT_FALLBACK::"):
-                        chat_text = tool_result.split("::", 1)[1]
-                        self.thinking_sound_active.clear()
-                        self.set_state(BotStates.SPEAKING, "Speaking...", cam_path=img_path)
-                        self.append_to_text("BOT: ", newline=False)
-                        self.append_to_text(chat_text, newline=True)
-                        with self.tts_queue_lock: self.tts_queue.append(chat_text)
-                        self.session_memory.append({"role": "assistant", "content": chat_text})
-                        self.wait_for_tts()
-                        self.set_state(BotStates.IDLE, "Ready")
+                if tool_result and tool_result.startswith("CHAT_FALLBACK::"):
+                    chat_text = tool_result.split("::", 1)[1]
+                    self._say(chat_text, img_path)
+                    self._remember(text, chat_text)
+                    self.wait_for_tts()
+                    self.set_state(BotStates.IDLE, "Ready")
+                    return
+
+                if tool_result == "IMAGE_CAPTURE_TRIGGERED":
+                    new_img_path = self.capture_image()
+                    if new_img_path:
+                        self.chat_and_respond(text, img_path=new_img_path)
                         return
+                    self._say("My camera isn't working right now.", img_path)
 
-                    if tool_result == "IMAGE_CAPTURE_TRIGGERED":
-                        new_img_path = self.capture_image()
-                        if new_img_path:
-                            self.chat_and_respond(text, img_path=new_img_path)
-                            return 
+                elif tool_result == "INVALID_ACTION":
+                    self._say("I am not sure how to do that.", img_path)
 
-                    elif tool_result == "INVALID_ACTION":
-                        fallback_text = "I am not sure how to do that."
-                        self.thinking_sound_active.clear()
-                        self.set_state(BotStates.SPEAKING, "Speaking...", cam_path=img_path)
-                        self.append_to_text("BOT: ", newline=False)
-                        self.append_to_text(fallback_text, newline=True)
-                        with self.tts_queue_lock: self.tts_queue.append(fallback_text)
+                elif tool_result == "SEARCH_EMPTY":
+                    self._say("I searched, but I couldn't find any news about that.", img_path)
 
-                    elif tool_result == "SEARCH_EMPTY":
-                        fallback_text = "I searched, but I couldn't find any news about that."
-                        self.thinking_sound_active.clear()
-                        self.set_state(BotStates.SPEAKING, "Speaking...", cam_path=img_path)
-                        self.append_to_text("BOT: ", newline=False)
-                        self.append_to_text(fallback_text, newline=True)
-                        with self.tts_queue_lock: self.tts_queue.append(fallback_text)
+                elif tool_result == "SEARCH_ERROR":
+                    self._say("I cannot reach the internet right now.", img_path)
 
-                    elif tool_result == "SEARCH_ERROR":
-                        fallback_text = "I cannot reach the internet right now."
-                        self.thinking_sound_active.clear()
-                        self.set_state(BotStates.SPEAKING, "Speaking...", cam_path=img_path)
-                        self.append_to_text("BOT: ", newline=False)
-                        self.append_to_text(fallback_text, newline=True)
-                        with self.tts_queue_lock: self.tts_queue.append(fallback_text)
+                elif tool_result:
+                    summary_prompt = [
+                        {"role": "system", "content": "Summarize this result in one short sentence."},
+                        {"role": "user", "content": f"RESULT: {tool_result}\nUser Question: {text}"}
+                    ]
 
-                    elif tool_result:
-                        summary_prompt = [
-                            {"role": "system", "content": "Summarize this result in one short sentence."},
-                            {"role": "user", "content": f"RESULT: {tool_result}\nUser Question: {text}"}
-                        ]
-                        
-                        self.set_state(BotStates.THINKING, "Reading...")
-                        self.thinking_sound_active.set()
-                        
-                        final_resp = ollama.chat(model=model_to_use, messages=summary_prompt, stream=False, options=OLLAMA_OPTIONS)
-                        final_text = final_resp['message']['content']
-                        
-                        self.thinking_sound_active.clear()
-                        self.set_state(BotStates.SPEAKING, "Speaking...", cam_path=img_path)
-                        
-                        self.append_to_text("BOT: ", newline=False)
-                        self.append_to_text(final_text, newline=True)
-                        with self.tts_queue_lock: self.tts_queue.append(final_text)
-                        self.session_memory.append({"role": "assistant", "content": final_text})
+                    self.set_state(BotStates.THINKING, "Reading...")
+                    self.thinking_sound_active.set()
+
+                    final_resp = ollama.chat(model=model_to_use, messages=summary_prompt, stream=False,
+                                             options=OLLAMA_OPTIONS, keep_alive=OLLAMA_KEEP_ALIVE)
+                    final_text = final_resp['message']['content']
+
+                    self._say(final_text, img_path)
+                    self._remember(text, final_text)
             else:
                 self.append_to_text("")
-                self.session_memory.append({"role": "assistant", "content": full_response_buffer}) 
-            
+                self._remember(text, full_response_buffer)
+
             self.wait_for_tts()
             self.set_state(BotStates.IDLE, "Ready")
-                
+
         except Exception as e:
             print(f"LLM Error: {e}")
             self.set_state(BotStates.ERROR, "Brain Freeze!")
@@ -964,11 +1052,10 @@ class BotGUI:
         if not clean.strip(): return
         
         print(f"[PIPER SPEAKING] '{clean}'", flush=True)
-        voice_model = CURRENT_CONFIG.get("voice_model", "piper/en_GB-semaine-medium.onnx")
-        
+
         try:
             self.current_audio_process = subprocess.Popen(
-                ["./piper/piper", "--model", voice_model, "--output-raw"], 
+                ["./piper/piper", "--model", VOICE_MODEL, "--output-raw"],
                 stdin=subprocess.PIPE, 
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL
@@ -983,28 +1070,40 @@ class BotGUI:
             except:
                 native_rate = 48000 
 
-            PIPER_RATE = 22050
+            # PIPER_RATE comes from the voice's .onnx.json (see voice_sample_rate)
             use_native_rate = False
-            
+
             try:
                 sd.check_output_settings(device=None, samplerate=PIPER_RATE)
             except:
                 use_native_rate = True
 
-            with sd.RawOutputStream(samplerate=native_rate if use_native_rate else PIPER_RATE, 
-                                    channels=1, dtype='int16', 
+            # Polyphase resampling ratio (e.g. 22050 -> 48000 is 320/147); far fewer
+            # clicks at chunk edges than FFT resampling each chunk.
+            gcd = np.gcd(native_rate, PIPER_RATE)
+            up, down = native_rate // gcd, PIPER_RATE // gcd
+
+            leftover = b""
+            with sd.RawOutputStream(samplerate=native_rate if use_native_rate else PIPER_RATE,
+                                    channels=1, dtype='int16',
                                     device=None, latency='low', blocksize=2048) as stream:
                 while True:
                     if self.interrupted.is_set(): break
                     data = self.current_audio_process.stdout.read(4096)
-                    if not data: break 
-                    
+                    if not data: break
+
+                    # A pipe read can end mid-sample (odd byte count); keep the
+                    # stray byte for the next read instead of crashing.
+                    data = leftover + data
+                    usable = len(data) - (len(data) % 2)
+                    data, leftover = data[:usable], data[usable:]
+
                     audio_chunk = np.frombuffer(data, dtype=np.int16)
                     if len(audio_chunk) > 0:
                         self.current_volume = np.max(np.abs(audio_chunk))
                         if use_native_rate:
-                            num_samples = int(len(audio_chunk) * (native_rate / PIPER_RATE))
-                            audio_chunk = scipy.signal.resample(audio_chunk, num_samples).astype(np.int16)
+                            audio_chunk = scipy.signal.resample_poly(audio_chunk, up, down)
+                            audio_chunk = np.clip(audio_chunk, -32768, 32767).astype(np.int16)
                         stream.write(audio_chunk.tobytes())
                     else:
                         self.current_volume = 0
@@ -1061,18 +1160,28 @@ class BotGUI:
         except: pass
 
     def load_chat_history(self):
-        if os.path.exists(MEMORY_FILE):
+        system = {"role": "system", "content": SYSTEM_PROMPT}
+        if CHAT_MEMORY and os.path.exists(MEMORY_FILE):
             try:
-                with open(MEMORY_FILE, "r") as f: return json.load(f)
-            except: pass
-        return [{"role": "system", "content": SYSTEM_PROMPT}]
+                with open(MEMORY_FILE, "r") as f:
+                    saved = json.load(f)
+                # Always use the CURRENT system prompt; the saved one may be outdated.
+                past = [m for m in saved if m.get("role") in ("user", "assistant")]
+                return [system] + past[-MAX_HISTORY_MESSAGES:]
+            except Exception as e:
+                print(f"[MEMORY] Could not load {MEMORY_FILE}: {e}", flush=True)
+        return [system]
 
     def save_chat_history(self):
+        if not CHAT_MEMORY:
+            return
         full = self.permanent_memory + self.session_memory
-        conv = full[1:]
-        if len(conv) > 10: conv = conv[-10:]
-        with open(MEMORY_FILE, "w") as f: 
-            json.dump([full[0]] + conv, f, indent=4)
+        conv = full[1:][-MAX_HISTORY_MESSAGES:]
+        try:
+            with open(MEMORY_FILE, "w") as f:
+                json.dump([{"role": "system", "content": SYSTEM_PROMPT}] + conv, f, indent=4)
+        except Exception as e:
+            print(f"[MEMORY] Could not save {MEMORY_FILE}: {e}", flush=True)
 
 if __name__ == "__main__":
     print("--- SYSTEM STARTING ---", flush=True)
